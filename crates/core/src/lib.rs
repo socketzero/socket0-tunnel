@@ -8,3 +8,4 @@
 pub mod agent;
 pub mod frames;
 pub mod hosts;
+pub mod identity;
