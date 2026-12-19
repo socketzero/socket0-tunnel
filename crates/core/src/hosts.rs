@@ -109,15 +109,20 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || a >= 240) // reserved
 }
 
+/// IPv6 is an allow-list: global unicast `2000::/3` only, minus the ranges inside it
+/// that are not ordinary hosts or that carry an IPv4 address of someone's choosing.
+/// Everything outside `2000::/3` is refused, which covers loopback, unspecified,
+/// IPv4-compatible `::/96`, NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, unique local,
+/// link-local, site-local and multicast.
 fn is_public_v6(ip: Ipv6Addr) -> bool {
-    let first = ip.segments()[0];
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || (first & 0xfe00) == 0xfc00 // fc00::/7, unique local
-        || (first & 0xffc0) == 0xfe80 // fe80::/10, link-local
-        || (first == 0x2001 && ip.segments()[1] == 0x0db8) // documentation
-        || (first == 0x0064 && ip.segments()[1] == 0xff9b)) // 64:ff9b::/96, NAT64 to any v4
+    let [first, second, ..] = ip.segments();
+    if (first & 0xe000) != 0x2000 {
+        return false;
+    }
+    !((first == 0x2001 && second < 0x0200) // 2001::/23, protocol assignments, Teredo included
+        || (first == 0x2001 && second == 0x0db8) // 2001:db8::/32, documentation
+        || first == 0x2002 // 2002::/16, 6to4: embeds an IPv4 address
+        || (first == 0x3fff && second < 0x1000)) // 3fff::/20, documentation
 }
 
 /// A resolver that drops every non-public address, so a public name that
@@ -213,6 +218,24 @@ mod tests {
     fn public_addresses_are_public() {
         assert!(is_public("8.8.8.8".parse().unwrap()));
         assert!(is_public("2606:4700:4700::1111".parse().unwrap()));
-        assert!(!is_public("64:ff9b::a00:1".parse().unwrap()));
+        assert!(is_public("2a00:1450:4001:81b::200e".parse().unwrap()));
+        for hidden in [
+            "64:ff9b::a00:1",   // NAT64 to 10.0.0.1
+            "64:ff9b:1::a00:1", // local-use NAT64
+            "::10.0.0.1",       // IPv4-compatible
+            "::ffff:127.0.0.1", // IPv4-mapped loopback
+            "2002:a00:1::1",    // 6to4 to 10.0.0.1
+            "2001::a00:1",      // Teredo
+            "2001:db8::1",      // documentation
+            "3fff::1",          // documentation
+            "fec0::1",          // site-local
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "::1",
+            "::",
+        ] {
+            assert!(!is_public(hidden.parse().unwrap()), "{hidden}");
+        }
     }
 }
