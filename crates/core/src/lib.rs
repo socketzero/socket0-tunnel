@@ -6,6 +6,7 @@
 //! makes the HTTPS call) and `adr/0051` (the agent enrols with its own key).
 
 pub mod agent;
+pub mod control;
 pub mod frames;
 pub mod hosts;
 pub mod identity;
