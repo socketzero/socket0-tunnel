@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -25,6 +25,11 @@ use crate::frames::{ErrorBody, Frame, Kind, RequestHead, ResponseHead, CHUNK};
 use crate::hosts::{HostPolicy, PublicOnlyResolver};
 
 const PING_EVERY: Duration = Duration::from_secs(5);
+/// How often a live socket is given a fresh connect token. A token lives two
+/// minutes (`adr/0051` E3), so one missed refresh still leaves the socket valid.
+const TOKEN_EVERY: Duration = Duration::from_secs(45);
+/// The gateway's close code for a tunnel that was revoked. Reconnecting cannot help.
+const CLOSE_REVOKED: u16 = 4003;
 const BACKOFF_START: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Frames queued toward the gateway before a response pump waits. Bounds memory per socket.
@@ -45,8 +50,10 @@ const HOP_BY_HOP: [&str; 9] = [
     "host",
 ];
 
-/// Where a connect token comes from. Called before every connection attempt,
-/// because a token is short-lived (`adr/0051` E3).
+/// Where a connect token comes from. Called before every connection attempt
+/// and again every `TOKEN_EVERY` while connected, because a token is
+/// short-lived and a socket is only valid while its token is (`adr/0051` E3).
+/// `None`: this gateway takes no token (a development stand-in).
 pub type TokenSource = Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, Result<Option<String>>> + Send + Sync>;
 
 #[derive(Clone)]
@@ -76,8 +83,9 @@ pub async fn run(config: AgentConfig, stats: Arc<Stats>, shutdown: impl std::fut
             _ = &mut shutdown => return Ok(()),
             outcome = session(&config, &client, &stats) => {
                 match outcome {
-                    Ok(()) => info!("gateway closed the connection"),
-                    Err(error) => warn!(%error, "connection lost"),
+                    Ok(Ended::Revoked) => bail!("this tunnel was revoked; run `socket0-tunnel logout`, then `login` to enrol again"),
+                    Ok(Ended::Closed) => info!("gateway closed the connection"),
+                    Err(error) => warn!(error = format!("{error:#}"), "connection lost"),
                 }
             }
         }
@@ -105,9 +113,18 @@ fn provider_client(policy: &HostPolicy) -> Result<reqwest::Client> {
         .context("building the provider HTTP client")
 }
 
-async fn session(config: &AgentConfig, client: &reqwest::Client, stats: &Arc<Stats>) -> Result<()> {
+/// How a session ended without an error.
+enum Ended {
+    Closed,
+    /// The gateway said the tunnel is revoked.
+    Revoked,
+}
+
+async fn session(config: &AgentConfig, client: &reqwest::Client, stats: &Arc<Stats>) -> Result<Ended> {
     let mut request = config.gateway_url.as_str().into_client_request().context("gateway URL")?;
-    if let Some(token) = (config.token)().await.context("getting a connect token")? {
+    let first_token = (config.token)().await.context("getting a connect token")?;
+    let refreshes = first_token.is_some();
+    if let Some(token) = first_token {
         request.headers_mut().insert(
             "authorization",
             HeaderValue::from_str(&format!("Bearer {token}")).context("connect token")?,
@@ -137,22 +154,42 @@ async fn session(config: &AgentConfig, client: &reqwest::Client, stats: &Arc<Sta
 
     let mut bodies: HashMap<u32, mpsc::Sender<std::io::Result<Bytes>>> = HashMap::new();
     let mut ping = tokio::time::interval(PING_EVERY);
+    let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + TOKEN_EVERY, TOKEN_EVERY);
     let outcome = loop {
         tokio::select! {
             _ = ping.tick() => {
                 if outbound.send(Message::text("ping")).await.is_err() {
-                    break Ok(());
+                    break Ok(Ended::Closed);
+                }
+            }
+            _ = refresh.tick(), if refreshes => {
+                // A failed refresh is not fatal yet: the current token may outlive the fault.
+                // If it does not, the gateway closes the socket and the agent reconnects.
+                match (config.token)().await {
+                    Ok(Some(token)) => {
+                        if outbound.send(Message::text(format!("token:{token}"))).await.is_err() {
+                            break Ok(Ended::Closed);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => warn!(error = format!("{error:#}"), "could not refresh the connect token"),
                 }
             }
             message = source.next() => {
                 let message = match message {
-                    None => break Ok(()),
+                    None => break Ok(Ended::Closed),
                     Some(Err(error)) => break Err(anyhow::Error::new(error).context("reading from the gateway")),
                     Some(Ok(message)) => message,
                 };
                 let data = match message {
                     Message::Binary(data) => data,
-                    Message::Close(_) => break Ok(()),
+                    Message::Close(Some(close)) if u16::from(close.code) == CLOSE_REVOKED => break Ok(Ended::Revoked),
+                    Message::Close(close) => {
+                        if let Some(close) = close {
+                            info!(code = u16::from(close.code), reason = %close.reason, "gateway is closing");
+                        }
+                        break Ok(Ended::Closed);
+                    }
                     _ => continue,
                 };
                 let Some(frame) = Frame::decode(data) else { continue };

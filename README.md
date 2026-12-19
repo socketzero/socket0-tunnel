@@ -13,14 +13,35 @@ It opens no listening port and needs only outbound TCP 443.
 
 Design: the Socket0 solution catalog, `product/tunnel` and ADRs 0049 to 0051.
 
+## Use
+
+```bash
+socket0-tunnel login --name home     # prints a code and this machine's key fingerprint
+socket0-tunnel run                   # connect and serve calls until stopped
+socket0-tunnel status                # which tunnel this is, and whether Socket0 still accepts it
+socket0-tunnel logout                # forget this machine's key
+```
+
+`login` makes a key on this machine and waits while a person approves the code in the Socket0
+console, after checking the fingerprint there matches. The approval names a tenant; `login` shows
+it and asks before joining, or pass `--tenant <id>` to accept only that one. The key is kept in
+`~/.config/socket0-tunnel/identity.json`, readable by you only, or handed in whole through
+`SOCKET0_TUNNEL_IDENTITY` so a container keeps nothing on disk.
+
+`run --allow-host api.example.com` limits the agent to the hosts you name. Without it, it calls
+any public HTTPS host on port 443 and never a private address.
+
+Revoking a tunnel is done in the console. A revoked agent is disconnected and exits.
+
 ## Status
 
-In development. `run` connects to a gateway and serves calls. Sign-in (`login`), `status`
-and `logout` are not built yet.
+In development, not released. Works against a control plane and a relay running on one machine
+(socket0-api `docs/tunnels.md`, "Try it on one machine"); nothing is deployed yet. Not built:
+the menu bar app, keychain storage, enrolment on a machine with no browser nearby.
 
 ## Develop
 
 ```bash
-cargo test
-cargo run -p socket0-tunnel -- run --gateway wss://…/connect/{tunnel}
+cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+RUST_LOG=socket0_tunnel_core=debug cargo run -p socket0-tunnel -- run   # logs one line per call served
 ```
