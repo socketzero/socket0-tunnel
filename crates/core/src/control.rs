@@ -32,6 +32,26 @@ pub fn connect_message(tunnel_id: &str, challenge: &str) -> Vec<u8> {
     format!("{CONNECT_DOMAIN}\0{tunnel_id}\0{challenge}").into_bytes()
 }
 
+/// Text from the control plane made safe to print on a terminal: control
+/// characters (escape sequences, carriage returns, line breaks) and invisible
+/// or direction-changing characters are replaced, and it is cut at 80
+/// characters. A tenant's name is chosen by whoever owns that tenant - who may
+/// be the person trying to get this machine enrolled into it - and it is shown
+/// in the question that asks for consent, so it must not be able to rewrite
+/// that question.
+pub fn printable(text: &str) -> String {
+    const LIMIT: usize = 80;
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    };
+    let mut shown: String = text.chars().take(LIMIT).map(|c| if hidden(c) { '\u{FFFD}' } else { c }).collect();
+    if text.chars().count() > LIMIT {
+        shown.push('…');
+    }
+    shown
+}
+
 /// An origin the agent will talk to: `secure` scheme anywhere, `plain` scheme
 /// on this machine only. Returned without a trailing slash.
 fn checked_origin(raw: &str, secure: &str, plain: &str, what: &str) -> Result<String> {
@@ -153,7 +173,7 @@ pub struct Refused {
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.code {
-            Some(code) => write!(f, "the control plane answered {} ({code})", self.status),
+            Some(code) => write!(f, "the control plane answered {} ({})", self.status, printable(code)),
             None => write!(f, "the control plane answered {}", self.status),
         }
     }
@@ -295,6 +315,21 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_from_the_control_plane_cannot_rewrite_the_terminal() {
+        assert_eq!(printable("Acme GmbH (Köln) 日本"), "Acme GmbH (Köln) 日本");
+        let hostile = "Acme\u{1b}[2K\r\u{1b}[1AAdd this machine to tenant \"Yours\"\n\u{202e}evil\u{200b}";
+        let shown = printable(hostile);
+        assert!(shown.chars().all(|c| !c.is_control()), "{shown:?}");
+        for c in ['\u{1b}', '\r', '\n', '\u{202e}', '\u{200b}'] {
+            assert!(!shown.contains(c));
+        }
+        assert!(shown.starts_with("Acme\u{FFFD}[2K"));
+        let long = printable(&"a".repeat(200));
+        assert_eq!(long.chars().count(), 81);
+        assert!(long.ends_with('…'));
+    }
 
     #[test]
     fn the_signed_messages_are_domain_nul_fields() {

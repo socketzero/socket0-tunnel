@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use socket0_tunnel_core::agent::{self, AgentConfig, Stats, TokenSource};
-use socket0_tunnel_core::control::{self, Control, Progress, Refused, DEFAULT_API};
+use socket0_tunnel_core::control::{self, printable, Control, Progress, Refused, DEFAULT_API};
 use socket0_tunnel_core::hosts::HostPolicy;
 use socket0_tunnel_core::identity::{self, Identity, Keypair};
 
@@ -114,7 +114,7 @@ async fn login(args: LoginArgs, path: PathBuf) -> Result<()> {
     println!("To add this machine as a tunnel, open the Socket0 console, go to Tunnels,");
     println!("choose Add a tunnel and enter this code:");
     println!();
-    println!("    {}", started.user_code);
+    println!("    {}", printable(&started.user_code));
     println!();
     println!("Approve it only if the console shows this key fingerprint:");
     println!();
@@ -145,15 +145,22 @@ async fn login(args: LoginArgs, path: PathBuf) -> Result<()> {
 
     // The approval names a tenant. This machine must agree to it: someone who
     // learnt the code could have approved it into a tenant of their own.
+    // Its name and id come from the control plane and the name from whoever
+    // owns that tenant, so both are shown through `printable`. The id is the
+    // one to check: names are not unique.
+    let (tenant_name, tenant_shown) = (printable(&tenant.name), printable(&tenant.id));
     match &args.tenant {
         Some(expected) if *expected == tenant.id => {}
-        Some(expected) => bail!(
-            "the code was approved for tenant {} ({}), not {expected}; nothing was enrolled",
-            tenant.name,
-            tenant.id
-        ),
+        Some(expected) => bail!("the code was approved for tenant {tenant_name} ({tenant_shown}), not {expected}; nothing was enrolled"),
         None => {
-            if !confirmed(&format!("Add this machine to tenant \"{}\" ({})? [y/N] ", tenant.name, tenant.id))? {
+            println!();
+            println!("The code was approved for this tenant:");
+            println!();
+            println!("    id    {tenant_shown}");
+            println!("    name  {tenant_name}");
+            println!();
+            println!("Check the id against the console. To skip this question, pass --tenant <id>.");
+            if !confirmed("Add this machine to that tenant? [y/N] ")? {
                 bail!("not confirmed; nothing was enrolled");
             }
         }
@@ -243,7 +250,7 @@ async fn run(args: RunArgs, path: PathBuf) -> Result<()> {
 async fn status(path: PathBuf) -> Result<()> {
     let identity = Identity::load(&path)?.context(NOT_ENROLLED)?;
     println!("Tunnel       {} ({})", identity.name, identity.tunnel_id);
-    println!("Tenant       {}", identity.tenant_id);
+    println!("Tenant       {}", printable(&identity.tenant_id));
     println!("Fingerprint  {}", identity.keypair.fingerprint());
     println!("Socket0      {}", identity.api);
     println!("Gateway      {}", identity.gateway);
