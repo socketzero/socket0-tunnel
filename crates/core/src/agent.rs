@@ -54,11 +54,21 @@ const HOP_BY_HOP: [&str; 9] = [
 /// and again every `TOKEN_EVERY` while connected, because a token is
 /// short-lived and a socket is only valid while its token is (`adr/0051` E3).
 /// `None`: this gateway takes no token (a development stand-in).
-pub type TokenSource = Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, Result<Option<String>>> + Send + Sync>;
+pub type TokenSource = Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, Result<Option<Grant>>> + Send + Sync>;
+
+/// One connect token, and the gateway it is for.
+#[derive(Clone, Debug)]
+pub struct Grant {
+    pub token: String,
+    /// `wss://…/v1/connect/{tunnel}` at the gateway the control plane named with
+    /// this token. A new socket goes there, so moving the gateway to another host
+    /// needs no re-enrolment (socket0-tunnel#5). `None`: use `AgentConfig::gateway_url`.
+    pub gateway_url: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct AgentConfig {
-    /// `wss://…/connect/{tunnel}`.
+    /// `wss://…/connect/{tunnel}`: where to connect when a grant names no gateway.
     pub gateway_url: String,
     pub token: TokenSource,
     pub policy: HostPolicy,
@@ -121,13 +131,17 @@ enum Ended {
 }
 
 async fn session(config: &AgentConfig, client: &reqwest::Client, stats: &Arc<Stats>) -> Result<Ended> {
-    let mut request = config.gateway_url.as_str().into_client_request().context("gateway URL")?;
-    let first_token = (config.token)().await.context("getting a connect token")?;
-    let refreshes = first_token.is_some();
-    if let Some(token) = first_token {
+    let first = (config.token)().await.context("getting a connect token")?;
+    let refreshes = first.is_some();
+    let url = first
+        .as_ref()
+        .and_then(|grant| grant.gateway_url.clone())
+        .unwrap_or_else(|| config.gateway_url.clone());
+    let mut request = url.as_str().into_client_request().context("gateway URL")?;
+    if let Some(grant) = first {
         request.headers_mut().insert(
             "authorization",
-            HeaderValue::from_str(&format!("Bearer {token}")).context("connect token")?,
+            HeaderValue::from_str(&format!("Bearer {}", grant.token)).context("connect token")?,
         );
     }
     request.headers_mut().insert(
@@ -166,8 +180,9 @@ async fn session(config: &AgentConfig, client: &reqwest::Client, stats: &Arc<Sta
                 // A failed refresh is not fatal yet: the current token may outlive the fault.
                 // If it does not, the gateway closes the socket and the agent reconnects.
                 match (config.token)().await {
-                    Ok(Some(token)) => {
-                        if outbound.send(Message::text(format!("token:{token}"))).await.is_err() {
+                    Ok(Some(grant)) => {
+                        // A refresh keeps this socket; a new gateway takes effect at the next connect.
+                        if outbound.send(Message::text(format!("token:{}", grant.token))).await.is_err() {
                             break Ok(Ended::Closed);
                         }
                     }
@@ -345,4 +360,91 @@ async fn serve(
         .send(Message::binary(Frame::empty(Kind::ResponseEnd, stream).encode()))
         .await;
     debug!(%host, %method, status, bytes = sent, ms = started.elapsed().as_millis() as u64, "call served");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    /// A one-shot gateway: accepts one WebSocket, reports its path and
+    /// authorization header, then closes it.
+    async fn gateway() -> (String, tokio::sync::oneshot::Receiver<(String, Option<String>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen, saw) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut seen = Some(seen);
+            let socket = tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response: Response| {
+                let auth = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let _ = seen.take().unwrap().send((request.uri().path().to_owned(), auth));
+                Ok(response)
+            })
+            .await
+            .unwrap();
+            drop(socket);
+        });
+        (format!("ws://{address}"), saw)
+    }
+
+    fn config(fallback: &str, grant: Option<Grant>) -> AgentConfig {
+        AgentConfig {
+            gateway_url: fallback.to_owned(),
+            token: Arc::new(move || {
+                let grant = grant.clone();
+                Box::pin(async move { Ok(grant) })
+            }),
+            policy: HostPolicy {
+                allow: vec![],
+                development_origin: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn connects_to_the_gateway_the_grant_names_not_the_saved_one() {
+        let (live, saw) = gateway().await;
+        // Nothing listens on port 1: if the agent used the saved address, it would fail to connect.
+        let cfg = config(
+            "ws://127.0.0.1:1/v1/connect/aaaa-old",
+            Some(Grant {
+                token: "t0k3n".into(),
+                gateway_url: Some(format!("{live}/v1/connect/aaaa-new")),
+            }),
+        );
+        let client = provider_client(&cfg.policy).unwrap();
+        let _ = session(&cfg, &client, &Arc::new(Stats::default())).await;
+        // Bounded: if the agent dialled the saved address, nothing ever connects here.
+        let (path, auth) = tokio::time::timeout(Duration::from_secs(5), saw)
+            .await
+            .expect("the named gateway was never dialled")
+            .unwrap();
+        assert_eq!(path, "/v1/connect/aaaa-new");
+        assert_eq!(auth.as_deref(), Some("Bearer t0k3n"));
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_the_saved_gateway_when_the_grant_names_none() {
+        let (live, saw) = gateway().await;
+        let cfg = config(
+            &format!("{live}/v1/connect/aaaa-saved"),
+            Some(Grant {
+                token: "t".into(),
+                gateway_url: None,
+            }),
+        );
+        let client = provider_client(&cfg.policy).unwrap();
+        let _ = session(&cfg, &client, &Arc::new(Stats::default())).await;
+        let (path, _) = tokio::time::timeout(Duration::from_secs(5), saw)
+            .await
+            .expect("the saved gateway was never dialled")
+            .unwrap();
+        assert_eq!(path, "/v1/connect/aaaa-saved");
+    }
 }

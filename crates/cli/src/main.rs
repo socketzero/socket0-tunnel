@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use socket0_tunnel_core::agent::{self, AgentConfig, Stats, TokenSource};
+use socket0_tunnel_core::agent::{self, AgentConfig, Grant, Stats, TokenSource};
 use socket0_tunnel_core::control::{self, printable, Control, Progress, Refused, DEFAULT_API};
 use socket0_tunnel_core::hosts::HostPolicy;
 use socket0_tunnel_core::identity::{self, Identity, Keypair};
@@ -225,7 +225,10 @@ async fn run(args: RunArgs, path: PathBuf) -> Result<()> {
                 let (control, identity) = (control.clone(), identity.clone());
                 Box::pin(async move {
                     let granted = control.connect_token(&identity).await.map_err(explained)?;
-                    Ok(Some(granted.token))
+                    Ok(Some(Grant {
+                        gateway_url: Some(control::connect_url(&granted.gateway, &identity.tunnel_id)),
+                        token: granted.token,
+                    }))
                 })
             });
             (gateway_url, source)
@@ -253,12 +256,18 @@ async fn status(path: PathBuf) -> Result<()> {
     println!("Tenant       {}", printable(&identity.tenant_id));
     println!("Fingerprint  {}", identity.keypair.fingerprint());
     println!("Socket0      {}", identity.api);
-    println!("Gateway      {}", identity.gateway);
-    // The one thing the control plane will tell an agent: whether it still gets a connect token.
+    // The one thing the control plane will tell an agent: whether it still gets a connect token,
+    // and for which gateway. The address saved at enrolment is only the fallback.
     match Control::new(&identity.api)?.connect_token(&identity).await {
-        Ok(_) => println!("Accepted     yes: Socket0 issued a connect token"),
+        Ok(granted) => {
+            println!("Gateway      {}", granted.gateway);
+            println!("Accepted     yes: Socket0 issued a connect token");
+        }
         Err(error) => match error.downcast_ref::<Refused>() {
-            Some(refused) if refused.status == 401 => println!("Accepted     no: Socket0 does not know this tunnel, or it was revoked"),
+            Some(refused) if refused.status == 401 => {
+                println!("Gateway      {} (saved at enrolment)", identity.gateway);
+                println!("Accepted     no: Socket0 does not know this tunnel, or it was revoked")
+            }
             Some(refused) if refused.status == 402 => println!("Accepted     no: the tenant's plan does not include tunnels"),
             Some(refused) => println!("Accepted     unknown: {refused}"),
             None => println!("Accepted     unknown: could not reach Socket0 ({error:#})"),
