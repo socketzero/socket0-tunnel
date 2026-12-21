@@ -1,0 +1,556 @@
+name: Release
+
+# A push of a v* tag starts this workflow. It builds socket0-tunnel for four
+# targets. It does the signature and the notarization of the macOS binaries.
+# It makes the attestations of each archive: SLSA provenance, CycloneDX SBOM
+# and SPDX SBOM. Then it makes the GitHub release and opens a PR in the
+# Homebrew tap. RELEASING.md gives the procedure and the secrets.
+#
+# The jobs, in sequence:
+#
+#   `validate` -> build (4 targets) -> sign-macos -> package
+#     -> sbom-attest (4 targets) -> `publish` -> homebrew
+#
+# Each job has only the access that it must have:
+# - build runs `cargo build`, thus the build scripts of all dependencies.
+#   It has no secret and only `contents: read`.
+# - sign-macos has the Apple secrets. It runs no cargo and no project code.
+#   It only does the signature and the notarization of the binaries.
+# - package and sbom-attest have `id-token: write` and
+#   `attestations: write`. They also run no project code.
+# - `publish` is the only job with `contents: write`.
+# - homebrew has the token of the tap and writes only to the tap.
+#
+# Input that is not safe: the tag name goes to scripts only through env.
+# The `validate` job compares it with a semver pattern before other jobs
+# use it.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+# With `shell: bash`, GitHub adds -eo pipefail. Thus a command that fails
+# in a pipe also stops the step.
+defaults:
+  run:
+    shell: bash
+
+# One run for each tag. A second push of the same tag waits. It does not
+# stop a release that is in progress.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # A toolchain that does not change. Thus a new stable Rust does not change
+  # the binaries of a tag. Change it only in a PR, after CI passes with it.
+  RUST_TOOLCHAIN: "1.100.1"
+  # cargo-auditable writes the list of dependencies into each binary. syft
+  # reads this list from the binary. Thus each SBOM gives the dependencies of
+  # the binary in the same archive.
+  CARGO_AUDITABLE_VERSION: "0.7.8"
+  SYFT_VERSION: "v1.58.0"
+  BIN: socket0-tunnel
+
+jobs:
+  validate:
+    name: Validate the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag is semver, equals the workspace version and is on main
+        id: check
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          [[ "$TAG" =~ $semver ]] || { echo "::error::tag '${TAG}' is not vX.Y.Z[-pre]"; exit 1; }
+          version="${TAG#v}"
+          workspace=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r --arg bin "$BIN" '.packages[] | select(.name == $bin) | .version')
+          [ "$workspace" = "$version" ] \
+            || { echo "::error::tag ${TAG} does not match the workspace version ${workspace}"; exit 1; }
+          # Make a release only from code that has a review: the tagged
+          # commit must be on main.
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::${TAG} points at ${GITHUB_SHA}, which is not on main"; exit 1; }
+          # Each archive contains the license. If the tag has no LICENSE
+          # file, stop.
+          [ -f LICENSE ] || { echo "::error::LICENSE is missing at ${TAG}"; exit 1; }
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          {
+            echo "version=${version}"
+            echo "prerelease=${prerelease}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # macOS: the two targets use the arm64 image. GitHub removes its
+          # Intel macOS images. Thus the arm64 image also builds the x86_64
+          # binary.
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15 }
+          # Linux: musl, with a build on a runner of the same architecture.
+          # A musl binary contains all its libraries. Thus it operates on
+          # all Linux systems, also on Alpine and with all glibc versions.
+          # A glibc binary operates only with the glibc of the build image
+          # or a newer glibc. GitHub removes `ubuntu-22.04` in April 2027.
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the musl C toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+      - name: Install Rust and cargo-auditable
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
+          cargo install --locked "cargo-auditable@${CARGO_AUDITABLE_VERSION}"
+      # No cache: a different workflow can write to a cache. Such data must
+      # not go into a release build.
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo auditable build --release --locked -p "$BIN" --target "$TARGET"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "target/${TARGET}/release/${BIN}" "$RUNNER_TEMP/out/${BIN}"
+      - name: Smoke test
+        # The x86_64 macOS binary runs with Rosetta 2 on the arm64 image.
+        run: |
+          "$RUNNER_TEMP/out/${BIN}" --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-${{ matrix.target }}
+          path: ${{ runner.temp }}/out/${{ env.BIN }}
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-macos:
+    name: Sign and notarize the macOS binaries
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 45
+    # The environment `release` has the Apple secrets. RELEASING.md tells
+    # how to make it available only to `v*` tags.
+    environment: release
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bin-*-apple-darwin
+          path: ${{ runner.temp }}/bin
+      # Before the owner adds the secrets, the signature is optional. Without
+      # the six secrets, the binaries have no signature, and the run shows a
+      # warning.
+      - name: Check the signing secrets
+        id: gate
+        env:
+          P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          missing=()
+          [ -n "$P12" ] || missing+=(APPLE_DEVELOPER_ID_CERT_P12_BASE64)
+          [ -n "$P12_PASSWORD" ] || missing+=(APPLE_DEVELOPER_ID_CERT_PASSWORD)
+          [ -n "$NOTARY_KEY" ] || missing+=(APPLE_NOTARY_KEY_P8_BASE64)
+          [ -n "$NOTARY_KEY_ID" ] || missing+=(APPLE_NOTARY_KEY_ID)
+          [ -n "$NOTARY_ISSUER_ID" ] || missing+=(APPLE_NOTARY_ISSUER_ID)
+          [ -n "$TEAM_ID" ] || missing+=(APPLE_TEAM_ID)
+          if [ "${#missing[@]}" -eq 6 ]; then
+            echo "::warning::No Apple signing secrets: the macOS binaries ship unsigned and not notarized. See RELEASING.md."
+            echo "sign=false" >> "$GITHUB_OUTPUT"
+          elif [ "${#missing[@]}" -gt 0 ]; then
+            # Some but not all: a mistake, not a decision. Stop the release.
+            echo "::error::Apple signing secrets are incomplete; missing: ${missing[*]}"
+            exit 1
+          else
+            echo "sign=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Import the Developer ID certificate into a temporary keychain
+        id: keychain
+        if: steps.gate.outputs.sign == 'true'
+        env:
+          P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || { echo "::error::APPLE_TEAM_ID is not a 10-character team ID"; exit 1; }
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(openssl rand -hex 24)
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
+          # Put the keychain first in the search list and keep the others.
+          mapfile -t others < <(security list-keychains -d user | tr -d '" ')
+          security list-keychains -d user -s "$keychain" "${others[@]}"
+          # Use the Developer ID Application identity of our team, by its
+          # SHA-1, so a second identity in the .p12 cannot be picked by mistake.
+          identity=$(security find-identity -v -p codesigning "$keychain" \
+            | awk -v team="($TEAM_ID)" '/Developer ID Application/ && index($0, team) { print $2; exit }')
+          [[ "$identity" =~ ^[0-9A-F]{40}$ ]] \
+            || { echo "::error::no Developer ID Application identity for team ${TEAM_ID} in the certificate"; exit 1; }
+          echo "keychain=${keychain}" >> "$GITHUB_OUTPUT"
+          echo "identity=${identity}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign with the hardened runtime
+        if: steps.gate.outputs.sign == 'true'
+        env:
+          KEYCHAIN: ${{ steps.keychain.outputs.keychain }}
+          IDENTITY: ${{ steps.keychain.outputs.identity }}
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            f="$RUNNER_TEMP/bin/bin-${target}/${BIN}"
+            # --options runtime: the hardened runtime, which notarization
+            # requires. --timestamp: a secure timestamp, so the signature
+            # stays valid after the certificate expires.
+            codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" \
+              --options runtime --timestamp --identifier "$BIN" "$f"
+            codesign --verify --strict --verbose=2 "$f"
+          done
+
+      # Apple does the notarization of a zip, a dmg or a pkg file, not of a
+      # bare binary. Thus the two binaries go into one zip file. You can
+      # attach a notarization ticket only to an app bundle, a dmg or a pkg,
+      # not to a bare Mach-O binary. Thus Gatekeeper gets the ticket from
+      # Apple when a binary from the release runs for the first time. The
+      # archives contain the binaries with the signature.
+      - name: Notarize
+        if: steps.gate.outputs.sign == 'true'
+        env:
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          [[ "$NOTARY_KEY_ID" =~ ^[A-Z0-9]{10}$ ]] || { echo "::error::APPLE_NOTARY_KEY_ID has the wrong form"; exit 1; }
+          [[ "$NOTARY_ISSUER_ID" =~ ^[0-9a-f-]{36}$ ]] || { echo "::error::APPLE_NOTARY_ISSUER_ID is not a UUID"; exit 1; }
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$NOTARY_KEY" | base64 --decode > "$key"
+          staging="$RUNNER_TEMP/notarize"
+          mkdir -p "$staging"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cp "$RUNNER_TEMP/bin/bin-${target}/${BIN}" "$staging/${BIN}-${target}"
+          done
+          ditto -c -k "$staging" "$RUNNER_TEMP/notarize.zip"
+          set +e
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" \
+            --wait --timeout 30m --output-format json > "$RUNNER_TEMP/notary.json"
+          rc=$?
+          set -e
+          rm -f "$key"
+          cat "$RUNNER_TEMP/notary.json"
+          status=$(jq -r '.status // empty' "$RUNNER_TEMP/notary.json")
+          if [ "$rc" -ne 0 ] || [ "$status" != "Accepted" ]; then
+            id=$(jq -r '.id // empty' "$RUNNER_TEMP/notary.json")
+            echo "::error::notarization status '${status}' (exit ${rc}); submission ${id}. Run: xcrun notarytool log ${id}"
+            exit 1
+          fi
+
+      - name: Remove the temporary keychain
+        if: always() && steps.keychain.outputs.keychain != ''
+        env:
+          KEYCHAIN: ${{ steps.keychain.outputs.keychain }}
+        run: security delete-keychain "$KEYCHAIN"
+
+      # With or without a signature, package gets the macOS binaries here.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-aarch64-apple-darwin
+          path: ${{ runner.temp }}/bin/bin-aarch64-apple-darwin/${{ env.BIN }}
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-x86_64-apple-darwin
+          path: ${{ runner.temp }}/bin/bin-x86_64-apple-darwin/${{ env.BIN }}
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Package, checksum and attest provenance
+    needs: [validate, sign-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # for the Sigstore certificate of the attestation
+      attestations: write # store the attestation on the repository
+    outputs:
+      base: ${{ steps.pack.outputs.base }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{signed-*-apple-darwin,bin-*-linux-musl}"
+          path: ${{ runner.temp }}/bin
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        id: syft
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+
+      # The same input gives the same archive bytes: sorted names, the
+      # commit time as mtime, no owner names, gzip without a name or time.
+      - name: Build the archives and SBOMs
+        id: pack
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$dist"
+          epoch=$(git log -1 --format=%ct)
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            case "$target" in
+              *-apple-darwin) src="$RUNNER_TEMP/bin/signed-${target}/${BIN}" ;;
+              *) src="$RUNNER_TEMP/bin/bin-${target}/${BIN}" ;;
+            esac
+            name="${BIN}-${VERSION}-${target}"
+            stage="$RUNNER_TEMP/stage/${name}"
+            mkdir -p "$stage"
+            install -m 0755 "$src" "$stage/${BIN}"
+            install -m 0644 LICENSE README.md "$stage/"
+            [ -f NOTICE ] && install -m 0644 NOTICE "$stage/"
+            tar --sort=name --mtime="@${epoch}" --owner=0 --group=0 --numeric-owner \
+              -C "$RUNNER_TEMP/stage" -cf - "$name" | gzip -9n > "$dist/${name}.tar.gz"
+            # syft reads the SBOM from the binary (the cargo-auditable data).
+            "$SYFT" scan "file:${stage}/${BIN}" --source-name "$name" --source-version "$VERSION" -q \
+              -o "cyclonedx-json=${dist}/${name}.cdx.json" \
+              -o "spdx-json=${dist}/${name}.spdx.json"
+            count=$(jq '.packages | length' "${dist}/${name}.spdx.json")
+            [ "$count" -gt 10 ] || { echo "::error::SBOM of ${target} lists ${count} packages; is the binary auditable?"; exit 1; }
+          done
+          echo "base=${BIN}-${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance of the archives
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dist/*.tar.gz
+
+      # The Signed-Releases check of Scorecard reads the *.sigstore.json and
+      # *.intoto.jsonl assets of a release.
+      - name: Keep the provenance bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          BASE: ${{ steps.pack.outputs.base }}
+        run: |
+          cp "$BUNDLE" "$RUNNER_TEMP/dist/${BASE}.provenance.sigstore.json"
+          jq -ce .dsseEnvelope "$BUNDLE" > "$RUNNER_TEMP/dist/${BASE}.intoto.jsonl"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # One SBOM attestation for each archive and format. actions/attest accepts
+  # one SBOM in each step. Thus a matrix of four targets with two steps.
+  sbom-attest:
+    name: Attest SBOMs of ${{ matrix.target }}
+    needs: [validate, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    env:
+      NAME: socket0-tunnel-${{ needs.validate.outputs.version }}-${{ matrix.target }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+      - name: Attest the CycloneDX SBOM
+        id: cdx
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dist/${{ env.NAME }}.tar.gz
+          sbom-path: ${{ runner.temp }}/dist/${{ env.NAME }}.cdx.json
+      - name: Attest the SPDX SBOM
+        id: spdx
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dist/${{ env.NAME }}.tar.gz
+          sbom-path: ${{ runner.temp }}/dist/${{ env.NAME }}.spdx.json
+      - name: Keep the SBOM bundles
+        env:
+          CDX_BUNDLE: ${{ steps.cdx.outputs.bundle-path }}
+          SPDX_BUNDLE: ${{ steps.spdx.outputs.bundle-path }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bundles"
+          cp "$CDX_BUNDLE" "$RUNNER_TEMP/bundles/${NAME}.cdx.sigstore.json"
+          cp "$SPDX_BUNDLE" "$RUNNER_TEMP/bundles/${NAME}.spdx.sigstore.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundles-${{ matrix.target }}
+          path: ${{ runner.temp }}/bundles/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the GitHub Release
+    needs: [validate, package, sbom-attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # for gh release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{dist,bundles-*}"
+          path: ${{ runner.temp }}/release
+          merge-multiple: true
+      # First a draft, then the assets, then the release becomes public. If
+      # the repository locks releases, a public release accepts no new
+      # asset.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+          BASE: ${{ needs.package.outputs.base }}
+        run: |
+          cd "$RUNNER_TEMP/release"
+          sha256sum -- *.tar.gz *.cdx.json *.spdx.json > SHA256SUMS
+          flags=(--draft --verify-tag --title "socket0-tunnel ${TAG}" --generate-notes)
+          [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" -- *
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          {
+            echo "### socket0-tunnel ${TAG}"
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+            echo
+            echo "Verify: \`gh attestation verify ${BASE}-<target>.tar.gz -R ${GITHUB_REPOSITORY}\`. See RELEASING.md."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  homebrew:
+    name: Propose the version to the Homebrew tap
+    needs: [validate, publish]
+    # The tap gets only stable versions.
+    if: needs.validate.outputs.prerelease == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The environment `release` has the token of the tap.
+    environment: release
+    permissions:
+      contents: read
+    env:
+      TAP: socketzero/homebrew-tap
+    steps:
+      # Use a GitHub App that is installed only on the tap, if it is set.
+      # If not, use the token in HOMEBREW_TAP_TOKEN. Without the two, show a
+      # warning and stop the job. The release is public at this time, and a
+      # person can change the tap manually.
+      - name: Get a token of the tap app
+        id: app-token
+        if: vars.TAP_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
+          owner: socketzero
+          repositories: homebrew-tap
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Check the tap token
+        id: gate
+        env:
+          TOKEN: ${{ steps.app-token.outputs.token || secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::No tap credential (TAP_APP_CLIENT_ID or HOMEBREW_TAP_TOKEN): the Homebrew formula is not updated. See RELEASING.md."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.gate.outputs.ok == 'true'
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.gate.outputs.ok == 'true'
+        with:
+          repository: ${{ env.TAP }}
+          token: ${{ steps.app-token.outputs.token || secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+          # The git push of the next step uses this credential. This job
+          # runs no code of the tap.
+          persist-credentials: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.gate.outputs.ok == 'true'
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+      - name: Write the formula and open a PR in the tap
+        if: steps.gate.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          TAG: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          (cd "$RUNNER_TEMP/dist" && sha256sum -- *.tar.gz) > "$RUNNER_TEMP/archives.sha256"
+          python3 -I source/scripts/homebrew-formula.py \
+            --version "$VERSION" --sums "$RUNNER_TEMP/archives.sha256" \
+            --repository "$GITHUB_REPOSITORY" > tap/Formula/socket0-tunnel.rb
+          cd tap
+          if git diff --quiet; then
+            echo "::notice::The formula already describes ${VERSION}."
+            exit 0
+          fi
+          branch="socket0-tunnel-${VERSION}"
+          git config user.name "socket0-release[bot]"
+          git config user.email "socket0-release[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "socket0-tunnel ${VERSION}"
+          git push --force origin "$branch"
+          if [ -z "$(gh pr list --repo "$TAP" --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --repo "$TAP" --head "$branch" --base main \
+              --title "socket0-tunnel ${VERSION}" \
+              --body "Updates the formula to socket0-tunnel ${TAG}. Archives and checksums from ${RUN_URL}."
+          fi

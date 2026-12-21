@@ -1,0 +1,230 @@
+name: Verify release
+
+# This workflow examines a public release with the steps of a user:
+#
+#   1. Each asset agrees with SHA256SUMS.
+#   2. Each archive has three attestations from release.yml for the release
+#      tag: SLSA provenance, CycloneDX SBOM and SPDX SBOM
+#      (`gh attestation verify`).
+#   3. On macOS: the code signature of each macOS binary. If the release
+#      has no signature (a release before the Apple secrets), the job shows
+#      a warning.
+#
+# If a check fails, the workflow opens an issue for the version, or adds a
+# comment to the open issue.
+#
+# Input that is not safe: the fields of the workflow_run event and the input
+# of a manual start go to scripts only through env. The scripts compare them
+# with a SHA or semver pattern first.
+# workflow_run is safe here: this workflow runs no code and no artifact of
+# the Release run. It gets the public release and examines it. It reads only
+# head_branch and head_sha of the event, and the `resolve` job examines the
+# two values.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: ["Release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version to verify, e.g. 0.1.0
+        required: true
+        type: string
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: verify-release-${{ github.event.workflow_run.head_sha || inputs.version }}
+  cancel-in-progress: false
+
+env:
+  BIN: socket0-tunnel
+  TARGETS: aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+
+jobs:
+  resolve:
+    name: Resolve the released version
+    # Only a Release run that passed, for a tag push in this repository,
+    # makes a public release. A Release run that failed possibly stopped
+    # before `publish`. For such a run, start this workflow manually after
+    # the release is public.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+          else
+            # For a tag push, head_branch is the tag name.
+            version="${HEAD_BRANCH#v}"
+            [ "$HEAD_BRANCH" = "v${version}" ] || { echo "::error::run is not for a v* tag"; exit 1; }
+            [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected head_sha"; exit 1; }
+          fi
+          [[ "$version" =~ $semver ]] || { echo "::error::version must be semver, e.g. 0.1.0"; exit 1; }
+          tagged=$(git rev-parse -q --verify "refs/tags/v${version}^{commit}") \
+            || { echo "::error::no tag v${version}"; exit 1; }
+          if [ "$EVENT" != "workflow_dispatch" ] && [ "$tagged" != "$HEAD_SHA" ]; then
+            echo "::error::tag v${version} points at ${tagged}, the Release run built ${HEAD_SHA}"; exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Verify ${{ needs.resolve.outputs.version }}
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Download the release assets
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir assets
+          gh release download "v${VERSION}" -R "$GITHUB_REPOSITORY" -D assets
+
+      - name: Checksums
+        id: sums
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/assets
+        run: |
+          for target in $TARGETS; do
+            for ext in tar.gz cdx.json spdx.json; do
+              f="${BIN}-${VERSION}-${target}.${ext}"
+              grep -Eq "^[0-9a-f]{64}  ${f//./\\.}\$" SHA256SUMS || { echo "::error::${f} is not in SHA256SUMS"; exit 1; }
+            done
+          done
+          sha256sum --strict -c SHA256SUMS
+
+      - name: GitHub artifact attestations
+        id: attestations
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNER: ${{ github.repository }}/.github/workflows/release.yml
+        run: |
+          failed=0
+          for target in $TARGETS; do
+            archive="${BIN}-${VERSION}-${target}.tar.gz"
+            for predicate in https://slsa.dev/provenance/v1 https://cyclonedx.org/bom https://spdx.dev/Document/v2.3; do
+              if gh attestation verify "$archive" -R "$GITHUB_REPOSITORY" \
+                  --signer-workflow "$SIGNER" --source-ref "refs/tags/v${VERSION}" \
+                  --deny-self-hosted-runners --predicate-type "$predicate" > /dev/null; then
+                echo "ok   ${archive} ${predicate}"
+              else
+                echo "::error::${archive}: no valid ${predicate} attestation"
+                failed=1
+              fi
+            done
+          done
+          exit "$failed"
+
+      - name: Summary
+        env:
+          SUMS: ${{ steps.sums.outcome }}
+          ATTESTATIONS: ${{ steps.attestations.outcome }}
+        run: |
+          {
+            echo "### Release verification: ${BIN} ${VERSION}"
+            echo
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| SHA256SUMS | ${SUMS} |"
+            echo "| Attestations (provenance, CycloneDX, SPDX) for each archive | ${ATTESTATIONS} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$SUMS" = "success" ] && [ "$ATTESTATIONS" = "success" ]
+
+  macos-signature:
+    name: macOS code signature of ${{ needs.resolve.outputs.version }}
+    needs: resolve
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Check the signature of the macOS binaries
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          failed=0
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            name="${BIN}-${VERSION}-${target}"
+            gh release download "v${VERSION}" -R "$GITHUB_REPOSITORY" -p "${name}.tar.gz"
+            tar -xzf "${name}.tar.gz"
+            f="${name}/${BIN}"
+            info=$(codesign -dvv "$f" 2>&1 || true)
+            if ! grep -q '^Authority=Developer ID Application' <<< "$info"; then
+              # Releases made before the Apple secrets were added are
+              # unsigned by design (release.yml warns in that case).
+              echo "::warning::${name}: not signed with a Developer ID"
+              continue
+            fi
+            if codesign --verify --strict --verbose=2 "$f" \
+                && grep -Eq 'flags=0x[0-9a-f]+\(runtime\)' <<< "$info"; then
+              echo "ok   ${name}: Developer ID, hardened runtime"
+            else
+              echo "::error::${name}: the signature is invalid or has no hardened runtime"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  report:
+    name: Report a failed verification
+    needs: [resolve, verify, macos-signature]
+    if: failure() && needs.resolve.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Release verification failed for ${VERSION}"
+          body="Verification of socket0-tunnel ${VERSION} failed: ${RUN_URL}
+
+          The run summary tells which check failed: checksums, attestations or the macOS signature."
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"${title}\" in:title" \
+            --json number,title | jq -r --arg t "$title" '[.[] | select(.title == $t) | .number][0] // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "Failed again: ${RUN_URL}"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
