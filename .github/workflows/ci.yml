@@ -1,21 +1,58 @@
 name: ci
+
+# Triggers carry no attacker-controlled text, and no run: step interpolates
+# github.event.* — nothing here consumes untrusted input.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
-permissions:
-  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Default to nothing; each job takes only what it needs.
+permissions: {}
 
 jobs:
   check:
+    # These names are required status checks in scripts/repo-settings.sh.
+    name: Check on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      # Every action is pinned to a commit SHA: a moved tag would run unreviewed
+      # code in the repository that builds the agent people run on their machines.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  deny:
+    # This exact name is a required status check in scripts/repo-settings.sh.
+    name: Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # RustSec advisories, licences, duplicate versions and sources, as set in
+      # deny.toml. The advisory database is fetched fresh on every run, so a new
+      # advisory against a locked crate fails the next push, not only a bump.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --all-features --locked
