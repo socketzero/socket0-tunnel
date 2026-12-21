@@ -1,0 +1,54 @@
+# cargo-deny: what may enter the agent's dependency tree.
+# Run locally with `cargo deny check`; CI runs the same in ci.yml (job "Dependencies").
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# The release targets of the agent. Checking only these keeps crates that never
+# build for them (for example wasm-only ones) out of the licence and ban checks.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+# Every RustSec advisory fails the check, unmaintained and yanked crates included.
+# To accept one, add its id to `ignore` with a reason, in review.
+db-urls = ["https://github.com/rustsec/advisory-db"]
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Permissive licences only, each compatible with shipping the agent under Apache-2.0.
+# A crate with two licences joined by OR passes when one of them is on this list.
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+]
+confidence-threshold = 0.93
+unused-allowed-license = "warn"
+
+[licenses.private]
+# The two workspace crates are publish = false; their licence is in the workspace Cargo.toml.
+ignore = true
+
+[bans]
+# Two versions of one crate cost build time and binary size, not safety: warn, do not fail.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+# crates.io only: no git dependencies, no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

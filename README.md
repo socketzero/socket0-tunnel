@@ -44,4 +44,21 @@ the menu bar app, keychain storage, enrolment on a machine with no browser nearb
 ```bash
 cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
 RUST_LOG=socket0_tunnel_core=debug cargo run -p socket0-tunnel -- run   # logs one line per call served
+cargo deny check                                                         # advisories, licences, sources (deny.toml)
 ```
+
+## Security
+
+Report a vulnerability privately, never in a public issue. See
+[SECURITY.md](SECURITY.md), which also says what the agent does not protect
+against.
+
+Each pull request and each push to `main` runs CodeQL (Rust and the workflows)
+and cargo-deny (RustSec advisories, licences, sources). OpenSSF Scorecard runs
+on `main`. Dependabot keeps the crates and the pinned actions current.
+`scripts/repo-settings.sh` holds the protection settings of the repository
+([docs/repo-settings.md](docs/repo-settings.md)).
+
+## Licence
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
